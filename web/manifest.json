@@ -1,0 +1,35 @@
+{
+    "name": "单词会",
+    "short_name": "单词会",
+    "start_url": ".",
+    "display": "standalone",
+    "background_color": "#1B2848",
+    "theme_color": "#1B2848",
+    "description": "单词会 — 离线优先间隔重复背单词应用",
+    "orientation": "portrait-primary",
+    "prefer_related_applications": false,
+    "icons": [
+        {
+            "src": "icons/Icon-192.png",
+            "sizes": "192x192",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-512.png",
+            "sizes": "512x512",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-maskable-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "maskable"
+        },
+        {
+            "src": "icons/Icon-maskable-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "maskable"
+        }
+    ]
+}

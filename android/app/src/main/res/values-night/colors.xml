@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 「深夜台灯」暗黑护眼主背景 -->
+    <color name="launch_bg">#14171F</color>
+</resources>
