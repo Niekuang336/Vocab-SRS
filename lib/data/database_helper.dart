@@ -1,5 +1,5 @@
 import 'dart:convert';
-import 'package:flutter/foundation.dart';
+import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
@@ -11,7 +11,6 @@ import '../models/user_card.dart';
 import '../models/word.dart';
 import '../models/wordbook.dart';
 import 'seed_data.dart';
-import 'web_memory_store.dart';
 
 class WordWithCard {
   final Word word;
@@ -162,9 +161,6 @@ class DatabaseHelper {
   }
 
   Database? _database;
-  final WebMemoryStore _webStore = WebMemoryStore();
-
-  bool get _useWebStore => kIsWeb && _database == null;
 
   /// 仅供单元测试注入内存数据库使用
   Future<void> initForTesting(Database testDb) async {
@@ -374,21 +370,6 @@ class DatabaseHelper {
 
   /// 首次启动检测到 words 表为空时，自动静默导入内置词库，并幂等构建内置词书关联
   Future<int> ensureSeedData() async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      int inserted = 0;
-      if (_webStore.words.isEmpty) {
-        for (final word in kSeedWords) {
-          if (_webStore.insertWordIgnoreDuplicate(word) > 0) {
-            inserted++;
-          }
-        }
-      }
-      await _ensureBuiltinWordbooksWeb();
-      await _webStore.persist();
-      return inserted;
-    }
-
     final db = await database;
     final countResult = await db.rawQuery('SELECT COUNT(*) AS cnt FROM words');
     final currentCount = Sqflite.firstIntValue(countResult) ?? 0;
@@ -409,47 +390,6 @@ class DatabaseHelper {
 
     await _ensureBuiltinWordbooksSqlite(db);
     return inserted;
-  }
-
-  Future<void> _ensureBuiltinWordbooksWeb() async {
-    final deletedCodes = await _getDeletedBuiltinCodes();
-    final existingCodes = _webStore.wordbooks.map((b) => b.code).toSet();
-    final now = DateTime.now().millisecondsSinceEpoch;
-
-    for (final spec in _builtinWordbookSpecs) {
-      if (existingCodes.contains(spec.code) ||
-          deletedCodes.contains(spec.code)) {
-        continue;
-      }
-
-      final List<int> matchedIds;
-      if (spec.allowEmpty) {
-        matchedIds = const [];
-      } else {
-        matchedIds = _webStore.words
-            .where((w) =>
-                w.id != null &&
-                (spec.tagFilter == null || w.tags.contains(spec.tagFilter)))
-            .map((w) => w.id!)
-            .toList();
-        if (matchedIds.isEmpty) continue;
-      }
-
-      final book = _webStore.upsertWordbook(
-        Wordbook(
-          code: spec.code,
-          name: spec.name,
-          groupName: spec.group,
-          description: spec.desc,
-          sortType: WordbookSortType.freq,
-          isCustom: false,
-          createdAt: now,
-        ),
-      );
-      if (matchedIds.isNotEmpty) {
-        _webStore.addWordsToWordbook(book.id!, matchedIds);
-      }
-    }
   }
 
   Future<void> _ensureBuiltinWordbooksSqlite(Database db) async {
@@ -527,43 +467,6 @@ class DatabaseHelper {
             .subtract(const Duration(milliseconds: 1))
             .millisecondsSinceEpoch;
 
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final existingWordIds =
-          _webStore.words.map((w) => w.id).whereType<int>().toSet();
-      final List<WordbookSummary> result = [];
-      for (final book in _webStore.wordbooks) {
-        final linked = (_webStore.wordbookWordIds[book.id] ?? const [])
-            .where(existingWordIds.contains)
-            .toList();
-        int mastered = 0;
-        int learning = 0;
-        int due = 0;
-        for (final wid in linked) {
-          final c = _webStore.cardsByWordId[wid];
-          if (c == null || c.state == CardState.newCard) continue;
-          if (c.state == CardState.mastered) {
-            mastered++;
-          } else {
-            learning++;
-            if (c.dueDate <= effectiveEnd) {
-              due++;
-            }
-          }
-        }
-        result.add(
-          WordbookSummary(
-            wordbook: book,
-            totalWords: linked.length,
-            masteredWords: mastered,
-            learningWords: learning,
-            dueReviewWords: due,
-          ),
-        );
-      }
-      return result;
-    }
-
     final db = await database;
     final rows = await db.rawQuery(
       '''
@@ -601,11 +504,6 @@ class DatabaseHelper {
   }
 
   Future<Wordbook?> getWordbookById(int id) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      return _webStore.wordbooks.where((b) => b.id == id).firstOrNull;
-    }
-
     final db = await database;
     final rows = await db.query(
       'wordbooks',
@@ -637,13 +535,6 @@ class DatabaseHelper {
       createdAt: now,
     );
 
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final saved = _webStore.upsertWordbook(book);
-      await _webStore.persist();
-      return saved;
-    }
-
     final db = await database;
     final id = await db.insert('wordbooks', book.toMap());
     return book.copyWith(id: id);
@@ -651,19 +542,6 @@ class DatabaseHelper {
 
   /// 删除词库（支持删除任意词库，并一并清理仅属于该词库的孤立单词及其学习进度与日志）
   Future<int> deleteWordbook(int wordbookId) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final target =
-          _webStore.wordbooks.where((b) => b.id == wordbookId).firstOrNull;
-      if (target == null) return 0;
-      if (!target.isCustom) {
-        await _recordDeletedBuiltinCode(target.code);
-      }
-      final removedOrphans = _webStore.deleteWordbookWithOrphans(wordbookId);
-      await _webStore.persist();
-      return removedOrphans;
-    }
-
     final db = await database;
     String? builtinCodeToRecord;
     int removedOrphans = 0;
@@ -736,12 +614,6 @@ class DatabaseHelper {
     if (id == null) {
       throw const FormatException('无法更新缺少 ID 的单词');
     }
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      _webStore.updateWord(updated);
-      await _webStore.persist();
-      return updated;
-    }
 
     final db = await database;
     final trimmedSpelling = updated.spelling.trim();
@@ -763,13 +635,6 @@ class DatabaseHelper {
 
   /// 删除单个单词（同步级联清理 wordbook_words、user_cards 与 review_logs）
   Future<void> deleteWord(int wordId) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      _webStore.deleteWord(wordId);
-      await _webStore.persist();
-      return;
-    }
-
     final db = await database;
     await db.transaction((txn) async {
       await txn.delete('review_logs', where: 'word_id = ?', whereArgs: [wordId]);
@@ -782,28 +647,6 @@ class DatabaseHelper {
     int startOfTodayMs, {
     int? wordbookId,
   }) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final Set<int?> allowed = wordbookId == null
-          ? _webStore.words.map((w) => w.id).toSet()
-          : (_webStore.wordbookWordIds[wordbookId] ?? const []).toSet();
-      final seen = <int>{};
-      final result = <int>[];
-      final sortedLogs = _webStore.logs
-          .where(
-            (l) =>
-                l.reviewTime >= startOfTodayMs && allowed.contains(l.wordId),
-          )
-          .toList()
-        ..sort((a, b) => b.reviewTime.compareTo(a.reviewTime));
-      for (final log in sortedLogs) {
-        if (seen.add(log.wordId)) {
-          result.add(log.wordId);
-        }
-      }
-      return result;
-    }
-
     final db = await database;
     if (wordbookId != null) {
       final rows = await db.rawQuery(
@@ -840,23 +683,6 @@ class DatabaseHelper {
     int upToMs, {
     int? wordbookId,
   }) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final Set<int?> allowed = wordbookId == null
-          ? _webStore.words.map((w) => w.id).toSet()
-          : (_webStore.wordbookWordIds[wordbookId] ?? const []).toSet();
-      final cards = _webStore.cardsByWordId.values
-          .where(
-            (c) =>
-                allowed.contains(c.wordId) &&
-                (c.state == CardState.learning || c.state == CardState.review) &&
-                c.dueDate <= upToMs,
-          )
-          .toList()
-        ..sort((a, b) => a.dueDate.compareTo(b.dueDate));
-      return cards.map((c) => c.wordId).toList();
-    }
-
     final db = await database;
     if (wordbookId != null) {
       final rows = await db.rawQuery(
@@ -888,13 +714,6 @@ class DatabaseHelper {
   }
 
   Future<void> updateWordbookSortType(int wordbookId, String sortType) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      _webStore.updateWordbookSortType(wordbookId, sortType);
-      await _webStore.persist();
-      return;
-    }
-
     final db = await database;
     await db.update(
       'wordbooks',
@@ -906,14 +725,6 @@ class DatabaseHelper {
 
   Future<int> addWordsToWordbook(int wordbookId, List<int> wordIds) async {
     if (wordIds.isEmpty) return 0;
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final before = (_webStore.wordbookWordIds[wordbookId] ?? const []).length;
-      _webStore.addWordsToWordbook(wordbookId, wordIds);
-      final after = (_webStore.wordbookWordIds[wordbookId] ?? const []).length;
-      await _webStore.persist();
-      return after - before;
-    }
 
     final db = await database;
     int added = 0;
@@ -944,11 +755,6 @@ class DatabaseHelper {
   }
 
   Future<Word?> getWordById(int id) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      return _webStore.words.where((w) => w.id == id).firstOrNull;
-    }
-
     final db = await database;
     final rows = await db.query(
       'words',
@@ -962,14 +768,6 @@ class DatabaseHelper {
 
   Future<Map<int, Word>> getWordsByIds(List<int> ids) async {
     if (ids.isEmpty) return {};
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final idSet = ids.toSet();
-      return {
-        for (final w in _webStore.words)
-          if (w.id != null && idSet.contains(w.id)) w.id!: w,
-      };
-    }
 
     final db = await database;
     final placeholders = List.filled(ids.length, '?').join(',');
@@ -988,11 +786,6 @@ class DatabaseHelper {
   }
 
   Future<UserCard?> getUserCardByWordId(int wordId) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      return _webStore.cardsByWordId[wordId];
-    }
-
     final db = await database;
     final rows = await db.query(
       'user_cards',
@@ -1006,15 +799,6 @@ class DatabaseHelper {
 
   Future<Map<int, UserCard>> getUserCardsByWordIds(List<int> wordIds) async {
     if (wordIds.isEmpty) return {};
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final Map<int, UserCard> map = {};
-      for (final id in wordIds) {
-        final c = _webStore.cardsByWordId[id];
-        if (c != null) map[id] = c;
-      }
-      return map;
-    }
 
     final db = await database;
     final placeholders = List.filled(wordIds.length, '?').join(',');
@@ -1035,24 +819,6 @@ class DatabaseHelper {
     int endOfTodayMs, {
     int? wordbookId,
   }) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final Set<int?> allowedWordIds = wordbookId == null
-          ? _webStore.words.map((w) => w.id).toSet()
-          : (_webStore.wordbookWordIds[wordbookId] ?? const []).toSet();
-      final dueCards = _webStore.cardsByWordId.values
-          .where(
-            (c) =>
-                allowedWordIds.contains(c.wordId) &&
-                c.state != CardState.mastered &&
-                c.state != CardState.newCard &&
-                c.dueDate <= endOfTodayMs,
-          )
-          .toList()
-        ..sort((a, b) => a.dueDate.compareTo(b.dueDate));
-      return dueCards.map((c) => c.wordId).toList();
-    }
-
     final db = await database;
     if (wordbookId != null) {
       final rows = await db.rawQuery(
@@ -1091,52 +857,6 @@ class DatabaseHelper {
     String sortType = WordbookSortType.freq,
   }) async {
     if (limit <= 0) return [];
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final Map<int, int> seqMap = {};
-      List<Word> candidates;
-      if (wordbookId != null) {
-        final linked = _webStore.wordbookWordIds[wordbookId] ?? const [];
-        for (int i = 0; i < linked.length; i++) {
-          seqMap[linked[i]] = i;
-        }
-        final linkedSet = linked.toSet();
-        candidates = _webStore.words
-            .where((w) => w.id != null && linkedSet.contains(w.id))
-            .toList();
-      } else {
-        candidates = List<Word>.from(_webStore.words);
-      }
-
-      candidates = candidates.where((w) {
-        if (w.id == null) return false;
-        final c = _webStore.cardsByWordId[w.id!];
-        return c == null || c.state == CardState.newCard;
-      }).toList();
-
-      if (sortType == WordbookSortType.random) {
-        candidates.shuffle();
-      } else {
-        candidates.sort((a, b) {
-          if (sortType == WordbookSortType.freq) {
-            final fa = a.freq ?? 1 << 30;
-            final fb = b.freq ?? 1 << 30;
-            final cmp = fa.compareTo(fb);
-            if (cmp != 0) return cmp;
-          } else if (sortType == WordbookSortType.alpha) {
-            return a.spelling.toLowerCase().compareTo(b.spelling.toLowerCase());
-          }
-          if (wordbookId != null) {
-            final sa = seqMap[a.id!] ?? 0;
-            final sb = seqMap[b.id!] ?? 0;
-            if (sa != sb) return sa.compareTo(sb);
-          }
-          return (a.id ?? 0).compareTo(b.id ?? 0);
-        });
-      }
-
-      return candidates.take(limit).map((w) => w.id!).toList();
-    }
 
     final db = await database;
     final String orderClause = switch (sortType) {
@@ -1181,18 +901,6 @@ class DatabaseHelper {
 
   /// 获取今日已学习的新词数量
   Future<int> getTodayLearnedNewWordsCount(int startOfTodayMs) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final Map<int, int> minReviewByWord = {};
-      for (final log in _webStore.logs) {
-        final prev = minReviewByWord[log.wordId];
-        if (prev == null || log.reviewTime < prev) {
-          minReviewByWord[log.wordId] = log.reviewTime;
-        }
-      }
-      return minReviewByWord.values.where((t) => t >= startOfTodayMs).length;
-    }
-
     final db = await database;
     final rows = await db.rawQuery(
       '''
@@ -1214,14 +922,6 @@ class DatabaseHelper {
     required UserCard updatedCard,
     required ReviewLog log,
   }) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final persisted = _webStore.upsertCard(updatedCard);
-      final logId = _webStore.insertLog(log);
-      await _webStore.persist();
-      return (persisted, logId);
-    }
-
     final db = await database;
     late UserCard persistedCard;
     late int logId;
@@ -1260,26 +960,6 @@ class DatabaseHelper {
 
   /// 斩词操作：直接标记为 mastered
   Future<UserCard> markWordMastered(int wordId, int nowMs) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final prev = _webStore.cardsByWordId[wordId];
-      final card = prev != null
-          ? prev.copyWith(state: CardState.mastered, lastReviewDate: nowMs)
-          : UserCard(
-              wordId: wordId,
-              state: CardState.mastered,
-              easeFactor: 2.5,
-              intervalDays: 3650,
-              repetitions: 1,
-              lapses: 0,
-              dueDate: nowMs + 3650 * 86400000,
-              lastReviewDate: nowMs,
-            );
-      final saved = _webStore.upsertCard(card);
-      await _webStore.persist();
-      return saved;
-    }
-
     final db = await database;
     late UserCard persistedCard;
 
@@ -1329,20 +1009,6 @@ class DatabaseHelper {
     required UserCard? previousCard,
     int? reviewLogIdToDelete,
   }) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      if (reviewLogIdToDelete != null) {
-        _webStore.logs.removeWhere((l) => l.id == reviewLogIdToDelete);
-      }
-      if (previousCard == null) {
-        _webStore.cardsByWordId.remove(wordId);
-      } else {
-        _webStore.upsertCard(previousCard);
-      }
-      await _webStore.persist();
-      return;
-    }
-
     final db = await database;
     await db.transaction((txn) async {
       if (reviewLogIdToDelete != null) {
@@ -1389,33 +1055,6 @@ class DatabaseHelper {
     String? stateFilter,
     int? wordbookId,
   }) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final q = query.trim().toLowerCase();
-      final Set<int>? bookWordSet = wordbookId != null
-          ? (_webStore.wordbookWordIds[wordbookId] ?? const []).toSet()
-          : null;
-      final items = _webStore.words.reversed
-          .where((w) => bookWordSet == null || bookWordSet.contains(w.id))
-          .map((w) => WordWithCard(word: w, card: _webStore.cardsByWordId[w.id]))
-          .where((item) {
-        if (q.isNotEmpty) {
-          final hitSpelling = item.word.spelling.toLowerCase().contains(q);
-          final hitMeaning = item.word.meaning.toLowerCase().contains(q);
-          final hitTag =
-              item.word.tags.any((t) => t.toLowerCase().contains(q));
-          if (!hitSpelling && !hitMeaning && !hitTag) return false;
-        }
-        if (stateFilter != null &&
-            stateFilter.isNotEmpty &&
-            stateFilter != 'all') {
-          if (item.effectiveState != stateFilter) return false;
-        }
-        return true;
-      }).toList();
-      return items;
-    }
-
     final db = await database;
     final trimmed = query.trim();
     final List<Object?> args = [];
@@ -1528,16 +1167,6 @@ class DatabaseHelper {
 
   /// 手动添加单个词条（可选自动关联到指定词书）
   Future<int> insertWord(Word word, {int? wordbookId}) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final id = _webStore.upsertWord(word);
-      if (wordbookId != null) {
-        _webStore.addWordsToWordbook(wordbookId, [id]);
-      }
-      await _webStore.persist();
-      return id;
-    }
-
     final db = await database;
     final id = await db.insert(
       'words',
@@ -1552,13 +1181,6 @@ class DatabaseHelper {
 
   /// 重置已斩词条回学习队列
   Future<void> resetWordProgress(int wordId) async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      _webStore.cardsByWordId.remove(wordId);
-      await _webStore.persist();
-      return;
-    }
-
     final db = await database;
     await db.delete('user_cards', where: 'word_id = ?', whereArgs: [wordId]);
   }
@@ -1577,122 +1199,73 @@ class DatabaseHelper {
         .subtract(const Duration(milliseconds: 1));
     final start365 = todayStart.subtract(const Duration(days: 365));
 
-    int totalWords;
-    int masteredWords;
-    int learningAndReviewWords;
     double averageStability = 3.0;
-    List<Map<String, dynamic>> todayLogs;
-    List<int> logTimestamps;
-    List<int> dueTimestamps;
 
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      totalWords = _webStore.words.length;
-      masteredWords = _webStore.cardsByWordId.values
-          .where((c) => c.state == CardState.mastered)
-          .length;
-      final activeCards = _webStore.cardsByWordId.values
-          .where(
-            (c) =>
-                c.state == CardState.learning || c.state == CardState.review,
-          )
-          .toList();
-      learningAndReviewWords = activeCards.length;
-      if (activeCards.isNotEmpty) {
-        final sumS = activeCards.fold<double>(
-          0.0,
-          (acc, c) => acc + c.effectiveStability,
-        );
-        averageStability = sumS / activeCards.length;
-      }
-      todayLogs = _webStore.logs
-          .where(
-            (l) =>
-                l.reviewTime >= todayStart.millisecondsSinceEpoch &&
-                l.reviewTime <= todayEnd.millisecondsSinceEpoch,
-          )
-          .map((l) => {'word_id': l.wordId, 'rating': l.rating})
-          .toList();
-      logTimestamps = _webStore.logs
-          .where((l) => l.reviewTime >= start365.millisecondsSinceEpoch)
-          .map((l) => l.reviewTime)
-          .toList();
-      dueTimestamps = _webStore.cardsByWordId.values
-          .where(
-            (c) =>
-                (c.state == CardState.learning ||
-                    c.state == CardState.review) &&
-                c.dueDate <= seventhDayEnd.millisecondsSinceEpoch,
-          )
-          .map((c) => c.dueDate)
-          .toList();
-    } else {
-      final db = await database;
-      totalWords = Sqflite.firstIntValue(
-            await db.rawQuery('SELECT COUNT(*) FROM words'),
-          ) ??
-          0;
-      masteredWords = Sqflite.firstIntValue(
-            await db.rawQuery(
-              'SELECT COUNT(*) FROM user_cards WHERE state = ?',
-              [CardState.mastered],
-            ),
-          ) ??
-          0;
-      learningAndReviewWords = Sqflite.firstIntValue(
-            await db.rawQuery(
-              'SELECT COUNT(*) FROM user_cards WHERE state IN (?, ?)',
-              [CardState.learning, CardState.review],
-            ),
-          ) ??
-          0;
-      final avgRows = await db.rawQuery(
-        '''
-        SELECT AVG(COALESCE(stability, CASE WHEN interval_days > 0 THEN interval_days ELSE 1.0 END)) AS avg_s
-        FROM user_cards
-        WHERE state IN (?, ?)
-        ''',
-        [CardState.learning, CardState.review],
-      );
-      final rawAvg = avgRows.first['avg_s'];
-      if (rawAvg is num && rawAvg > 0) {
-        averageStability = rawAvg.toDouble();
-      }
-
-      todayLogs = await db.query(
-        'review_logs',
-        columns: ['word_id', 'rating'],
-        where: 'review_time >= ? AND review_time <= ?',
-        whereArgs: [
-          todayStart.millisecondsSinceEpoch,
-          todayEnd.millisecondsSinceEpoch,
-        ],
-      );
-
-      final logRows = await db.query(
-        'review_logs',
-        columns: ['review_time'],
-        where: 'review_time >= ?',
-        whereArgs: [start365.millisecondsSinceEpoch],
-      );
-      logTimestamps =
-          logRows.map((r) => (r['review_time'] as num).toInt()).toList();
-
-      final dueRows = await db.rawQuery(
-        '''
-        SELECT due_date
-        FROM user_cards
-        WHERE state IN (?, ?) AND due_date <= ?
-        ''',
-        [
-          CardState.learning,
-          CardState.review,
-          seventhDayEnd.millisecondsSinceEpoch,
-        ],
-      );
-      dueTimestamps =
-          dueRows.map((r) => (r['due_date'] as num).toInt()).toList();
+    final db = await database;
+    final totalWords = Sqflite.firstIntValue(
+          await db.rawQuery('SELECT COUNT(*) FROM words'),
+        ) ??
+        0;
+    final masteredWords = Sqflite.firstIntValue(
+          await db.rawQuery(
+            'SELECT COUNT(*) FROM user_cards WHERE state = ?',
+            [CardState.mastered],
+          ),
+        ) ??
+        0;
+    final learningAndReviewWords = Sqflite.firstIntValue(
+          await db.rawQuery(
+            'SELECT COUNT(*) FROM user_cards WHERE state IN (?, ?)',
+            [CardState.learning, CardState.review],
+          ),
+        ) ??
+        0;
+    final avgRows = await db.rawQuery(
+      '''
+      SELECT AVG(COALESCE(stability, CASE WHEN interval_days > 0 THEN interval_days ELSE 1.0 END)) AS avg_s
+      FROM user_cards
+      WHERE state IN (?, ?)
+      ''',
+      [CardState.learning, CardState.review],
+    );
+    final rawAvg = avgRows.first['avg_s'];
+    if (rawAvg is num && rawAvg > 0) {
+      averageStability = rawAvg.toDouble();
     }
+
+    final todayLogs = await db.query(
+      'review_logs',
+      columns: ['word_id', 'rating'],
+      where: 'review_time >= ? AND review_time <= ?',
+      whereArgs: [
+        todayStart.millisecondsSinceEpoch,
+        todayEnd.millisecondsSinceEpoch,
+      ],
+    );
+
+    final logRows = await db.query(
+      'review_logs',
+      columns: ['review_time'],
+      where: 'review_time >= ?',
+      whereArgs: [start365.millisecondsSinceEpoch],
+    );
+    final logTimestamps =
+        logRows.map((r) => (r['review_time'] as num).toInt()).toList();
+
+    final dueRows = await db.rawQuery(
+      '''
+      SELECT due_date
+      FROM user_cards
+      WHERE state IN (?, ?) AND due_date <= ?
+      ''',
+      [
+        CardState.learning,
+        CardState.review,
+        seventhDayEnd.millisecondsSinceEpoch,
+      ],
+    );
+    final dueTimestamps =
+        dueRows.map((r) => (r['due_date'] as num).toInt()).toList();
 
     final int todayReviewedCount = todayLogs.length;
     final Set<int> uniqueWordIds = {};
@@ -1860,59 +1433,6 @@ class DatabaseHelper {
         inserted: 0,
         skipped: initialSkipped,
         detectedFormat: detectedFormat,
-        targetWordbookId: targetWordbookId,
-        targetWordbookName: targetWordbookName,
-      );
-    }
-
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      int inserted = 0;
-      int updated = 0;
-      int skipped = initialSkipped;
-      final List<int> linkedIds = [];
-      for (final word in words) {
-        final existingId = _webStore.findWordIdBySpelling(word.spelling);
-        if (existingId != null) {
-          final idx = _webStore.words.indexWhere((w) => w.id == existingId);
-          if (idx >= 0) {
-            final merged = _mergeEnrichedWord(_webStore.words[idx], word);
-            if (merged != null) {
-              _webStore.words[idx] = merged;
-              updated++;
-            } else {
-              skipped++;
-            }
-          } else {
-            skipped++;
-          }
-          linkedIds.add(existingId);
-        } else {
-          final newId = _webStore.insertWordIgnoreDuplicate(word);
-          if (newId > 0) {
-            inserted++;
-            linkedIds.add(newId);
-          } else {
-            skipped++;
-          }
-        }
-      }
-      int linkedCount = 0;
-      if (targetWordbookId != null && linkedIds.isNotEmpty) {
-        final before =
-            (_webStore.wordbookWordIds[targetWordbookId] ?? const []).length;
-        _webStore.addWordsToWordbook(targetWordbookId, linkedIds);
-        final after =
-            (_webStore.wordbookWordIds[targetWordbookId] ?? const []).length;
-        linkedCount = after - before;
-      }
-      await _webStore.persist();
-      return CsvImportResult(
-        inserted: inserted,
-        updated: updated,
-        skipped: skipped,
-        detectedFormat: detectedFormat,
-        linkedToWordbook: linkedCount,
         targetWordbookId: targetWordbookId,
         targetWordbookName: targetWordbookName,
       );
@@ -2124,32 +1644,6 @@ class DatabaseHelper {
 
   /// 导出全量学习进度、词库与词书关联为 JSON（schema_version: 2）
   Future<String> exportFullBackupJson() async {
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      final List<Map<String, dynamic>> links = [];
-      _webStore.wordbookWordIds.forEach((bookId, wordIds) {
-        for (int i = 0; i < wordIds.length; i++) {
-          links.add({
-            'wordbook_id': bookId,
-            'word_id': wordIds[i],
-            'seq': i,
-          });
-        }
-      });
-      final payload = {
-        'schema_version': 2,
-        'app': 'vocab_srs',
-        'exported_at': DateTime.now().toIso8601String(),
-        'words': _webStore.words.map((w) => w.toJson()).toList(),
-        'wordbooks': _webStore.wordbooks.map((b) => b.toJson()).toList(),
-        'wordbook_words': links,
-        'user_cards':
-            _webStore.cardsByWordId.values.map((c) => c.toJson()).toList(),
-        'review_logs': _webStore.logs.map((l) => l.toJson()).toList(),
-      };
-      return const JsonEncoder.withIndent('  ').convert(payload);
-    }
-
     final db = await database;
     final wordRows = await db.query('words', orderBy: 'id ASC');
     final bookRows = await db.query('wordbooks', orderBy: 'id ASC');
@@ -2219,48 +1713,6 @@ class DatabaseHelper {
             .map((m) => ReviewLog.fromJson(Map<String, dynamic>.from(m)))
             .toList()
         : <ReviewLog>[];
-
-    if (_useWebStore) {
-      await _webStore.ensureLoaded();
-      _webStore.clearAll();
-      final Map<int, int> oldWordIdToNewId = {};
-      for (final word in words) {
-        final oldId = word.id;
-        final newId = _webStore.upsertWord(word);
-        if (oldId != null) oldWordIdToNewId[oldId] = newId;
-      }
-      final Map<int, int> oldBookIdToNewId = {};
-      for (final book in books) {
-        final oldId = book.id;
-        final saved = _webStore.upsertWordbook(book.copyWith(id: null));
-        if (oldId != null && saved.id != null) {
-          oldBookIdToNewId[oldId] = saved.id!;
-        }
-      }
-      for (final link in links) {
-        final oldBookId = (link['wordbook_id'] as num?)?.toInt();
-        final oldWordId = (link['word_id'] as num?)?.toInt();
-        if (oldBookId == null || oldWordId == null) continue;
-        final mappedBookId = oldBookIdToNewId[oldBookId];
-        final mappedWordId = oldWordIdToNewId[oldWordId] ?? oldWordId;
-        if (mappedBookId != null) {
-          _webStore.addWordsToWordbook(mappedBookId, [mappedWordId]);
-        }
-      }
-      if (books.isEmpty) {
-        _ensureBuiltinWordbooksWeb();
-      }
-      for (final card in cards) {
-        final mappedId = oldWordIdToNewId[card.wordId] ?? card.wordId;
-        _webStore.upsertCard(card.copyWith(wordId: mappedId));
-      }
-      for (final log in logs) {
-        final mappedId = oldWordIdToNewId[log.wordId] ?? log.wordId;
-        _webStore.insertLog(log.copyWith(wordId: mappedId));
-      }
-      await _webStore.persist();
-      return;
-    }
 
     final db = await database;
     await db.transaction((txn) async {

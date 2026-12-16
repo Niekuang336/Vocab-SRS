@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
@@ -254,14 +253,6 @@ class UpdateService {
     required void Function(int receivedBytes, int totalBytes) onProgress,
     bool Function()? isCancelled,
   }) async {
-    if (kIsWeb) {
-      final ok = await openInBrowser(info.apkDownloadUrl);
-      return UpdateInstallResult(
-        success: ok,
-        message: ok ? '已在浏览器中开始下载安装包' : '无法打开下载链接，请手动前往 GitHub 下载',
-      );
-    }
-
     final client = http.Client();
     IOSink? sink;
     File? targetFile;
@@ -344,9 +335,6 @@ class UpdateService {
 
   /// 兜底：通过 Android 原生 Intent 唤起系统浏览器打开下载链接
   Future<bool> openInBrowser(String url) async {
-    if (kIsWeb) {
-      return false;
-    }
     try {
       final ok = await _installerChannel.invokeMethod<bool>(
         'openUrl',

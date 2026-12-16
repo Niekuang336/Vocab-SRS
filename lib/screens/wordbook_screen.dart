@@ -1009,6 +1009,49 @@ class _WordbookScreenState extends ConsumerState<WordbookScreen> {
                   _handleRestoreBackupJson();
                 },
               ),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: p.cardSecondarySurface,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: p.cardBorder),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.menu_book_outlined,
+                          size: 16,
+                          color: p.textSecondary,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Word / Excel / TXT 导入格式说明',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: p.textPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '• Word (.docx / .doc)：支持“单词 + 音标 + 释义”段落与词表表格\n'
+                      '• Excel (.xlsx / .csv)：表头自动识别 word / phonetic / meaning / example 等列\n'
+                      '• TXT / Markdown / 粘贴文本：每行一个词条，Tab 或双空格分列即可',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        height: 1.5,
+                        color: p.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ],
           ),
         ),

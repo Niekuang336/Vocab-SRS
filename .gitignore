@@ -61,7 +61,6 @@ run_enrich_deepseek.bat
 
 # 本机路径脚本、早期需求文档与个人词库数据
 build_apk.bat
-preview_pc.bat
 flutter.md
 *.csv
 *.docx

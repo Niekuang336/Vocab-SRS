@@ -2,7 +2,7 @@
 const String kGithubRepo = 'Niekuang336/Vocab-SRS';
 
 /// 平台包信息不可用时的安全兜底版本号
-const String kFallbackAppVersion = '4.0.0';
+const String kFallbackAppVersion = '1.0.2';
 
 /// GitHub Releases 最新版本 API 地址
 String get kGithubLatestReleaseApi =>

@@ -21,9 +21,11 @@ import 'package:vocab_srs/models/wordbook.dart';
 import 'package:vocab_srs/providers/settings_provider.dart';
 import 'package:vocab_srs/providers/study_queue_provider.dart';
 import 'package:vocab_srs/providers/theme_provider.dart';
+import 'package:vocab_srs/screens/settings_screen.dart';
 import 'package:vocab_srs/screens/splash_screen.dart';
 import 'package:vocab_srs/widgets/daily_complete_celebration.dart';
 import 'package:vocab_srs/widgets/flashcard_widget.dart';
+import 'package:vocab_srs/widgets/ink_controls.dart';
 import 'package:vocab_srs/widgets/update_dialog.dart';
 import 'package:vocab_srs/widgets/vertical_word_feed.dart';
 
@@ -1251,6 +1253,147 @@ recalcitrant [rɪˈkælsɪtrənt] adj. 顽抗的
         expect(find.text('浏览器下载'), findsOneWidget);
         expect(find.text('稍后再说'), findsOneWidget);
         expect(tester.takeException(), isNull);
+      }
+    });
+  });
+
+  group('纸墨极简控件与设置页重构测试', () {
+    testWidgets('亮色与暗黑模式下 4 张设置卡片无溢出且导词指南已移出', (
+      WidgetTester tester,
+    ) async {
+      final db = (await tester.runAsync(openFreshTestDb))!;
+      try {
+        for (final mode in const [ThemeMode.light, ThemeMode.dark]) {
+          SharedPreferences.setMockInitialValues({});
+          final prefs = await SharedPreferences.getInstance();
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                sharedPreferencesProvider.overrideWithValue(prefs),
+              ],
+              child: MaterialApp(
+                key: ValueKey(mode),
+                theme: AppThemes.lightTheme(),
+                darkTheme: AppThemes.darkTheme(),
+                themeMode: mode,
+                home: const SettingsScreen(),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.text('学习计划与算法'), findsOneWidget);
+          await tester.scrollUntilVisible(find.text('刷词交互与外观'), 200);
+          expect(find.text('刷词交互与外观'), findsOneWidget);
+          await tester.scrollUntilVisible(find.text('每日复习提醒'), 200);
+          expect(find.text('每日复习提醒'), findsOneWidget);
+          await tester.scrollUntilVisible(find.text('数据与关于'), 200);
+          expect(find.text('数据与关于'), findsOneWidget);
+          expect(find.textContaining('Word / Excel / TXT'), findsNothing);
+          expect(find.byIcon(Icons.check), findsNothing);
+          expect(tester.takeException(), isNull);
+        }
+      } finally {
+        await tester.runAsync(db.close);
+      }
+    });
+
+    testWidgets('InkSegmentedBar 切换、信息弹窗与提醒时间显隐逻辑正确', (
+      WidgetTester tester,
+    ) async {
+      final db = (await tester.runAsync(openFreshTestDb))!;
+      try {
+        SharedPreferences.setMockInitialValues({
+          kPrefReminderEnabled: false,
+        });
+        final prefs = await SharedPreferences.getInstance();
+        final container = ProviderContainer(
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: AppThemes.lightTheme(),
+              darkTheme: AppThemes.darkTheme(),
+              themeMode: ThemeMode.light,
+              home: const SettingsScreen(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(InkSlider), findsOneWidget);
+
+        // 点击第一个 info 图标弹出说明弹窗
+        await tester.tap(find.byIcon(Icons.info_outline).first);
+        await tester.pumpAndSettle();
+        expect(find.text('间隔重复算法（FSRS / SM-2）'), findsOneWidget);
+        Navigator.of(tester.element(find.text('间隔重复算法（FSRS / SM-2）'))).pop();
+        await tester.pumpAndSettle();
+
+        // 切换到经典 SM-2 并验证目标记忆保留率平滑隐藏
+        await tester.tap(find.text('经典 SM-2'));
+        await tester.pumpAndSettle();
+        expect(
+          container.read(settingsProvider).schedulerAlgorithm,
+          SchedulerAlgorithm.sm2,
+        );
+        expect(find.text('目标记忆保留率'), findsNothing);
+
+        // 滚动到卡片二验证 InkSwitch 并切换主题为深色
+        await tester.scrollUntilVisible(find.text('触觉震动反馈'), 200);
+        expect(find.byType(InkSwitch), findsAtLeastNWidgets(2));
+        await tester.tap(find.text('深色'));
+        await tester.pumpAndSettle();
+        expect(container.read(themeModeProvider), ThemeMode.dark);
+
+        // 滚动到卡片三验证关闭提醒时不显示每日提醒时间
+        await tester.scrollUntilVisible(find.text('开启每日本地推送'), 200);
+        expect(find.byType(InkSwitch), findsAtLeastNWidgets(1));
+        expect(find.text('每日提醒时间'), findsNothing);
+      } finally {
+        await tester.runAsync(db.close);
+      }
+    });
+
+    testWidgets('开启提醒后显示统一时间徽标 InkTimeBadge', (
+      WidgetTester tester,
+    ) async {
+      final db = (await tester.runAsync(openFreshTestDb))!;
+      try {
+        SharedPreferences.setMockInitialValues({
+          kPrefReminderEnabled: true,
+          kPrefReminderHour: 21,
+          kPrefReminderMinute: 0,
+        });
+        final prefs = await SharedPreferences.getInstance();
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              sharedPreferencesProvider.overrideWithValue(prefs),
+            ],
+            child: MaterialApp(
+              theme: AppThemes.lightTheme(),
+              home: const SettingsScreen(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(find.text('每日提醒时间'), 200);
+        expect(find.text('每日提醒时间'), findsOneWidget);
+        expect(find.byType(InkTimeBadge), findsOneWidget);
+        expect(find.text('21:00'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.runAsync(db.close);
       }
     });
   });
